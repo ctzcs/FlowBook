@@ -18,7 +18,7 @@ import (
 
 // AppVersion is the fallback version used during local `go run` / dev runs.
 // Packaged builds via `mygo build` inject the version from mygo.config.ts into mygo.App.Version().
-const AppVersion = "0.2.0"
+const AppVersion = "0.3.0"
 
 //go:embed CHANGELOG.md
 var embeddedChangelog string
@@ -65,6 +65,7 @@ var (
 	UpdateProgress     = mygo.NewEvent[UpdateProgressEvent]("update-progress")
 	UpdateStateChanged = mygo.NewEvent[AppInfo]("update-state-changed")
 	NavigateView       = mygo.NewEvent[string]("navigate-view")
+	PrinciplesChanged  = mygo.NewEvent[string]("principles-changed")
 )
 
 // AppService provides version, About metadata, update workflow, and window helpers.
@@ -77,11 +78,32 @@ type AppService struct {
 
 	minimizeToFloatFn  func()
 	restoreFromFloatFn func()
+	openCardWindowFn   func(id string)
 
 	dragStartCursor mygo.Point
 	dragStartX      int
 	dragStartY      int
 	dragMoved       bool
+
+	restoreGraceUntil time.Time
+}
+
+func (a *AppService) isCompactMode() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.isCompact
+}
+
+func (a *AppService) markRestored() {
+	a.mu.Lock()
+	a.restoreGraceUntil = time.Now().Add(350 * time.Millisecond)
+	a.mu.Unlock()
+}
+
+func (a *AppService) inRestoreGrace() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return time.Now().Before(a.restoreGraceUntil)
 }
 
 func NewAppService() *AppService {
@@ -301,6 +323,7 @@ func (a *AppService) SetCompactMode(ctx context.Context, compact bool) bool {
 		win.SetMinimumSize(340, 440)
 		win.SetSize(400, 680)
 		a.isCompact = true
+		a.restoreGraceUntil = time.Now().Add(350 * time.Millisecond)
 	} else if !compact && a.isCompact {
 		w, h := a.normalWidth, a.normalHeight
 		if w < 800 {
@@ -392,6 +415,28 @@ func (a *AppService) UpdateFloatDrag(ctx context.Context) bool {
 		win.SetPosition(nx, ny)
 	}
 	return moved
+}
+
+// OpenPrincipleWindow opens (or focuses) a standalone desktop sticky-note window for a methodology card.
+func (a *AppService) OpenPrincipleWindow(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	a.mu.Lock()
+	fn := a.openCardWindowFn
+	a.mu.Unlock()
+	if fn != nil {
+		fn(id)
+	}
+}
+
+// CloseCurrentWindow closes the caller window (used by frameless sticky-note pop-out windows).
+func (a *AppService) CloseCurrentWindow(ctx context.Context) {
+	win := mygo.CallerWindow(ctx)
+	if win != nil {
+		win.Close()
+	}
 }
 
 // EndFloatDrag finishes a drag gesture and reports whether the pointer actually dragged (vs clicked).

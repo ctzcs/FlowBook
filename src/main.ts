@@ -1,3 +1,4 @@
+import { isMyGo, onFileDrop } from "mygo-runtime";
 import {
   AIService,
   AppService,
@@ -9,6 +10,7 @@ import {
   type Mistake,
   type NoteBlock,
   type ParkingItem,
+  type PrincipleCard,
   type Project,
   type StoreSnapshot,
   type Task,
@@ -30,16 +32,21 @@ import {
   todayStr,
 } from "./utils";
 
-type ViewName = "focus" | "review" | "about";
+type ViewName = "focus" | "principles" | "review" | "about";
 type ReviewScope = "day" | "week" | "month";
 type CalendarRange = "month" | "year";
 type ReflectionKind = "insight" | "issue";
-type DragGroup = "task" | "block" | "parking";
+type DragGroup = "task" | "block" | "parking" | "principle";
 
 interface AppState {
   view: ViewName;
   selectedDate: string;
   selectedProjectId: string; // "" = 全部项目
+  principlesProjectFilter: string; // "" = 全部, "__global__" = 通用, or projectId
+  editingPrincipleId: string | null;
+  editingPrincipleColor: string;
+  confirmDeletePrincipleId: string | null;
+  promoteInsightId: string | null;
   calYear: number;
   calMonth: number;
   calRange: CalendarRange;
@@ -74,10 +81,44 @@ interface AppState {
   showProjectModal: boolean;
   newProjectColor: string;
   confirmDeleteProjId: string | null;
+  lightboxSrc: string | null;
+  dataPkgBusy: boolean;
+  dataPkgStatus: string;
+  confirmReplaceImport: boolean;
   toastText: string | null;
 }
 
 const PROJECT_COLORS = ["#3b82f6", "#10b981", "#f59e0b", "#8b5cf6", "#ec4899", "#06b6d4", "#ef4444"];
+
+const NOTE_COLORS: Array<{ id: string; label: string; swatch: string }> = [
+  { id: "yellow", label: "便签黄", swatch: "#facc15" },
+  { id: "paper", label: "素白", swatch: "#e2e8f0" },
+  { id: "blue", label: "浅蓝", swatch: "#60a5fa" },
+  { id: "green", label: "青绿", swatch: "#34d399" },
+  { id: "rose", label: "浅粉", swatch: "#fb7185" },
+];
+
+function noteColorClass(color?: string): string {
+  switch (color) {
+    case "paper":
+    case "blue":
+    case "green":
+    case "rose":
+      return `note-${color}`;
+    default:
+      return "note-yellow";
+  }
+}
+
+function noteColorSwatch(color?: string): string {
+  return NOTE_COLORS.find((c) => c.id === color)?.swatch ?? "#facc15";
+}
+
+function nextNoteColor(color?: string): string {
+  const idx = NOTE_COLORS.findIndex((c) => c.id === color);
+  const next = NOTE_COLORS[(idx + 1) % NOTE_COLORS.length];
+  return next?.id ?? "yellow";
+}
 
 const now = new Date();
 
@@ -85,6 +126,11 @@ const state: AppState = {
   view: "focus",
   selectedDate: todayStr(),
   selectedProjectId: "",
+  principlesProjectFilter: "",
+  editingPrincipleId: null,
+  editingPrincipleColor: "yellow",
+  confirmDeletePrincipleId: null,
+  promoteInsightId: null,
   calYear: now.getFullYear(),
   calMonth: now.getMonth(),
   calRange: "month",
@@ -123,6 +169,7 @@ const state: AppState = {
     mistakes: [],
     rules: [],
     notes: [],
+    principles: [],
     customTags: [],
     dataPath: "",
   },
@@ -134,6 +181,10 @@ const state: AppState = {
   showProjectModal: false,
   newProjectColor: "#3b82f6",
   confirmDeleteProjId: null,
+  lightboxSrc: null,
+  dataPkgBusy: false,
+  dataPkgStatus: "",
+  confirmReplaceImport: false,
   toastText: null,
 };
 
@@ -227,18 +278,36 @@ async function init() {
     render();
   });
   events.navigateView.on((target) => {
-    if (target === "focus" || target === "review" || target === "about") {
+    if (target === "focus" || target === "principles" || target === "review" || target === "about") {
       state.view = target;
       render();
     }
   });
+  events.principlesChanged.on(async (changedId) => {
+    if (state.editingPrincipleId) {
+      if (state.editingPrincipleId === changedId) return;
+      try {
+        state.snapshot = await FlowService.getSnapshot();
+      } catch {
+        // Ignore transient sync errors while editing another card.
+      }
+      return;
+    }
+    await refreshData();
+  });
 
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      if (state.showProjectModal || state.waitModalTaskId) {
+      if (state.lightboxSrc) {
+        state.lightboxSrc = null;
+        render();
+        return;
+      }
+      if (state.showProjectModal || state.waitModalTaskId || state.promoteInsightId) {
         state.showProjectModal = false;
         state.confirmDeleteProjId = null;
         state.waitModalTaskId = null;
+        state.promoteInsightId = null;
         render();
         return;
       }
@@ -249,6 +318,10 @@ async function init() {
         state.view = "focus";
         render();
       } else if (e.key === "2") {
+        e.preventDefault();
+        state.view = "principles";
+        render();
+      } else if (e.key === "3") {
         e.preventDefault();
         state.view = "review";
         render();
@@ -265,7 +338,104 @@ async function init() {
     }
   });
 
+  // Paste screenshot / image directly into Markdown blocks or active methodology card (Ctrl+V)
+  window.addEventListener("paste", async (e) => {
+    const principleEditor = document.getElementById("active-principle-content") as HTMLTextAreaElement | null;
+    if (state.view !== "focus" && !(state.view === "principles" && principleEditor)) return;
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    let imageFile: File | null = null;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it && it.type.startsWith("image/")) {
+        imageFile = it.getAsFile();
+        if (imageFile) break;
+      }
+    }
+    if (!imageFile) return;
+
+    e.preventDefault();
+    try {
+      const base64 = await fileToBase64(imageFile);
+      const url = await FlowService.saveImageBytes(imageFile.name || "paste.png", base64);
+      if (state.view === "principles" && principleEditor) {
+        const md = `![image](${url})`;
+        const start = principleEditor.selectionStart;
+        const end = principleEditor.selectionEnd;
+        const val = principleEditor.value;
+        const prefix = start > 0 && val[start - 1] !== "\n" ? "\n" : "";
+        principleEditor.value = val.slice(0, start) + prefix + md + val.slice(end);
+        const pos = start + prefix.length + md.length;
+        principleEditor.setSelectionRange(pos, pos);
+        showToast("图片已插入方法论卡片");
+      } else {
+        await insertMarkdownImage(url, "image");
+      }
+    } catch (err) {
+      showToast(`粘贴图片失败：${String(err)}`);
+    }
+  });
+
+  // Drag & drop local image files directly onto the window
+  if (isMyGo()) {
+    onFileDrop(async ({ paths }) => {
+      if (state.view !== "focus" || !paths || paths.length === 0) return;
+      const imgRe = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
+      const imagePaths = paths.filter((p) => imgRe.test(p));
+      if (imagePaths.length === 0) return;
+      for (const p of imagePaths) {
+        try {
+          const url = await FlowService.importImageFile(p);
+          const name = p.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") || "image";
+          await insertMarkdownImage(url, name);
+        } catch (err) {
+          showToast(`导入图片失败：${String(err)}`);
+        }
+      }
+    });
+  }
+
   render();
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result ?? "");
+      const comma = res.indexOf(",");
+      resolve(comma >= 0 ? res.slice(comma + 1) : res);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("读取图片失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function insertMarkdownImage(url: string, alt: string) {
+  const md = `![${alt}](${url})`;
+  const activeEditor = document.getElementById("active-block-editor") as HTMLTextAreaElement | null;
+  if (activeEditor && state.editingBlockId) {
+    const start = activeEditor.selectionStart;
+    const end = activeEditor.selectionEnd;
+    const val = activeEditor.value;
+    const prefix = start > 0 && val[start - 1] !== "\n" ? "\n" : "";
+    const nextVal = val.slice(0, start) + prefix + md + val.slice(end);
+    activeEditor.value = nextVal;
+    const pos = start + prefix.length + md.length;
+    activeEditor.setSelectionRange(pos, pos);
+    autoSizeTextarea(activeEditor);
+    const blk = state.snapshot.blocks.find((b) => b.id === state.editingBlockId);
+    if (blk) {
+      await FlowService.saveBlock(blk.id, blk.date, nextVal, blk.projectId ?? "", "", blk.parentId ?? "");
+      state.snapshot = await FlowService.getSnapshot();
+    }
+    showToast("图片已插入区块");
+    return;
+  }
+
+  await FlowService.saveBlock("", state.selectedDate, md, state.selectedProjectId, "", "");
+  showToast("图片已添加到 Content");
+  await refreshData();
 }
 
 function rankTags(list: Mistake[]): Array<{ tag: string; count: number; issueCount: number; insightCount: number }> {
@@ -313,7 +483,7 @@ function renderBrandLogoSVG(size: number, idSuffix: string): string {
 }
 
 function renderTitlebar(): string {
-  const ver = state.appInfo?.version ? `v${state.appInfo.version}` : "v0.2.0";
+  const ver = state.appInfo?.version ? `v${state.appInfo.version}` : "v0.3.0";
   const hasUpdate = Boolean(state.appInfo?.availableVersion);
 
   return `
@@ -325,13 +495,14 @@ function renderTitlebar(): string {
       </div>
       <nav class="nav-tabs">
         <button class="nav-tab ${state.view === "focus" ? "active" : ""}" data-nav="focus">今日</button>
+        <button class="nav-tab ${state.view === "principles" ? "active" : ""}" data-nav="principles">方法论</button>
         <button class="nav-tab ${state.view === "review" ? "active" : ""}" data-nav="review">日历与总结</button>
       </nav>
       <div class="title-actions">
         <button class="icon-btn" data-action="minimize-to-float" title="缩成桌面悬浮图标">
           ◉ 悬浮
         </button>
-        <button class="icon-btn ${state.pinned ? "active" : ""}" data-action="toggle-pin" title="窗口置顶">
+        <button class="icon-btn ${state.pinned ? "active" : ""}" data-action="toggle-pin" title="${state.pinned ? "已置顶固定（迷你模式下切走不自动收起）" : "置顶固定（未置顶时，迷你模式点击外部自动缩成悬浮图标）"}">
           ${state.pinned ? "📌 已置顶" : "📌 置顶"}
         </button>
         <button class="icon-btn ${state.compact ? "active" : ""}" data-action="toggle-compact" title="切换迷你模式">
@@ -716,7 +887,10 @@ function renderFocusView(): string {
 
             <div class="feynman-divider">
               <span class="feynman-label">Content</span>
-              <button class="btn btn-xs btn-ghost" data-action="add-empty-block">+</button>
+              <div class="form-row" style="gap:4px;">
+                <button class="btn btn-xs btn-ghost" data-action="pick-image" title="插入本地图片（也支持直接 Ctrl+V 粘贴截图或拖入图片）">🖼</button>
+                <button class="btn btn-xs btn-ghost" data-action="add-empty-block" title="新建区块">+</button>
+              </div>
             </div>
 
             <div class="block-list">
@@ -831,6 +1005,11 @@ function renderFocusView(): string {
                                <span class="editable-text" data-action="edit-mistake" data-id="${m.id}" title="点击修改">${renderInlineMarkdown(m.summary)}</span>`
                         }
                       </div>
+                      ${
+                        isInsight
+                          ? `<button class="btn btn-xs btn-ghost insight-promote-btn" data-action="open-promote-insight" data-id="${m.id}" title="沉淀到方法论卡片">→方法论</button>`
+                          : ""
+                      }
                       <button class="btn btn-xs btn-ghost btn-danger" data-action="delete-mistake" data-id="${m.id}">×</button>
                     </div>
                   `;
@@ -854,6 +1033,192 @@ function activityLevel(score: number): number {
   if (score <= 5) return 2;
   if (score <= 9) return 3;
   return 4;
+}
+
+function renderPrinciplesView(): string {
+  const filter = state.principlesProjectFilter;
+  const activeProjects = getActiveProjects();
+  const allCards = [...(state.snapshot.principles ?? [])].sort((a, b) => a.order - b.order);
+
+  const visibleCards = allCards.filter((c) => {
+    if (filter === "") return true;
+    if (filter === "__global__") return !c.projectId;
+    return c.projectId === filter;
+  });
+
+  const renderCard = (card: PrincipleCard) => {
+    const isEditing = state.editingPrincipleId === card.id;
+    const activeColor = isEditing ? state.editingPrincipleColor : card.color;
+    const proj = getProjectById(card.projectId);
+    const confirmingDel = state.confirmDeletePrincipleId === card.id;
+
+    if (isEditing) {
+      return `
+        <article class="principle-card ${noteColorClass(activeColor)}">
+          <form id="principle-edit-form" class="principle-editor-form" data-id="${card.id}">
+            <input
+              id="active-principle-title"
+              class="principle-title-input"
+              type="text"
+              value="${escapeHtml(card.title)}"
+              placeholder="卡片标题（如：五步法、遇到问题时…）"
+              autocomplete="off"
+            />
+            <div class="principle-editor-meta">
+              <div class="note-color-dots">
+                ${NOTE_COLORS.map(
+                  (nc) => `
+                  <button
+                    type="button"
+                    class="note-color-dot ${activeColor === nc.id ? "selected" : ""}"
+                    style="background:${nc.swatch}"
+                    data-action="pick-principle-color"
+                    data-color="${nc.id}"
+                    title="${escapeHtml(nc.label)}"
+                  ></button>
+                `,
+                ).join("")}
+              </div>
+              <select id="active-principle-project" class="inline-proj-select" title="所属项目">
+                <option value="" ${!card.projectId ? "selected" : ""}>通用（全部项目）</option>
+                ${activeProjects
+                  .map(
+                    (p) =>
+                      `<option value="${escapeHtml(p.id)}" ${card.projectId === p.id ? "selected" : ""}>${escapeHtml(p.name)}</option>`,
+                  )
+                  .join("")}
+              </select>
+            </div>
+            <textarea
+              id="active-principle-content"
+              class="principle-content-input"
+              placeholder="输入高密度方法论、检查清单或心法…&#10;支持 Markdown：# 标题、- 列表、- [ ] 待办、**加粗**、==高亮==、Tab 缩进"
+            >${escapeHtml(card.content)}</textarea>
+            <div class="principle-editor-foot">
+              <span class="muted" style="font-size:11.5px;">支持 ==高亮== · Tab 缩进 · Ctrl+Enter 保存</span>
+              <div class="form-row" style="gap:6px;">
+                <button type="button" class="btn btn-xs btn-ghost" data-action="cancel-edit-principle">取消</button>
+                <button type="submit" class="btn btn-xs btn-primary">保存</button>
+              </div>
+            </div>
+          </form>
+        </article>
+      `;
+    }
+
+    return `
+      <article class="principle-card ${noteColorClass(card.color)} draggable-item" draggable="false" data-drag-group="principle" data-drag-id="${card.id}">
+        <div class="principle-card-head">
+          <div class="principle-head-left">
+            <span class="drag-handle" title="按住拖动调整卡片顺序">⋮⋮</span>
+            <h3 class="principle-title" title="${escapeHtml(card.title)}">${escapeHtml(card.title || "未命名卡片")}</h3>
+            ${
+              proj
+                ? `<span class="proj-mini-tag"><span class="proj-dot" style="background:${escapeHtml(proj.color)}"></span>${escapeHtml(proj.name)}</span>`
+                : ""
+            }
+          </div>
+          <div class="principle-head-actions">
+            <button type="button" class="principle-icon-btn" data-action="pop-principle" data-id="${card.id}" title="贴到桌面（弹出独立置顶便签窗口）">📌 贴桌面</button>
+            <button type="button" class="principle-icon-btn" data-action="edit-principle" data-id="${card.id}" title="编辑卡片">编辑</button>
+            ${
+              confirmingDel
+                ? `<button type="button" class="principle-icon-btn danger" data-action="confirm-delete-principle" data-id="${card.id}">确认删?</button>
+                   <button type="button" class="principle-icon-btn" data-action="cancel-delete-principle">取消</button>`
+                : `<button type="button" class="principle-icon-btn danger" data-action="ask-delete-principle" data-id="${card.id}" title="删除卡片">×</button>`
+            }
+          </div>
+        </div>
+        <div class="principle-card-body" data-action="edit-principle" data-id="${card.id}" title="点击编辑（拖选文本可直接复制）">
+          ${renderMarkdownBlock(card.content, `principle:${card.id}`)}
+        </div>
+      </article>
+    `;
+  };
+
+  return `
+    <div class="principles-page">
+      <div class="principles-topbar">
+        <div class="project-bar">
+          <span class="proj-pill ${filter === "" ? "active" : ""}" data-action="filter-principles" data-id="">全部 (${allCards.length})</span>
+          <span class="proj-pill ${filter === "__global__" ? "active" : ""}" data-action="filter-principles" data-id="__global__">通用</span>
+          ${activeProjects
+            .map(
+              (p) => `
+            <span class="proj-pill ${filter === p.id ? "active" : ""}" data-action="filter-principles" data-id="${p.id}">
+              <span class="proj-dot" style="background:${escapeHtml(p.color)}"></span>
+              <span>${escapeHtml(p.name)}</span>
+            </span>
+          `,
+            )
+            .join("")}
+        </div>
+        <div class="form-row" style="gap:8px;">
+          <span class="muted" style="font-size:12px;">支持 ==高亮== · 点 📌 可作为置顶便签贴在桌面</span>
+          <button type="button" class="btn btn-xs btn-primary" data-action="add-principle">+ 新建卡片</button>
+        </div>
+      </div>
+
+      <div class="principles-scroll">
+        ${
+          visibleCards.length === 0
+            ? `
+          <div class="principle-empty-state">
+            <div style="font-size:14px; color:var(--text); font-weight:500;">还没有方法论卡片</div>
+            <div>把高频复用的心法、问题排查清单或设计原则写在这里，需要时直接「📌 贴桌面」置顶对照。</div>
+            <button type="button" class="btn btn-primary" data-action="add-principle">+ 创建第一张方法论卡片</button>
+          </div>
+        `
+            : `<div class="principles-grid">${visibleCards.map(renderCard).join("")}</div>`
+        }
+      </div>
+    </div>
+  `;
+}
+
+function renderPromoteInsightModal(): string {
+  if (!state.promoteInsightId) return "";
+  const item = state.snapshot.mistakes.find((m) => m.id === state.promoteInsightId);
+  if (!item) return "";
+  const cards = [...(state.snapshot.principles ?? [])].sort((a, b) => a.order - b.order);
+
+  return `
+    <div class="modal-backdrop" data-action="close-promote-modal">
+      <div class="modal-card" data-stop-prop="true">
+        <div class="card-header" style="margin-bottom:0;">
+          <h3 class="card-title">沉淀到方法论</h3>
+          <button type="button" class="btn btn-xs btn-ghost" data-action="close-promote-modal">×</button>
+        </div>
+        <div class="promote-quote">${escapeHtml(item.summary)}</div>
+
+        ${
+          cards.length > 0
+            ? `
+          <div class="task-section-label" style="margin:2px 0;">追加到已有卡片</div>
+          <div class="promote-card-list">
+            ${cards
+              .map(
+                (c) => `
+              <button type="button" class="promote-card-option ${noteColorClass(c.color)}" data-action="append-insight-to-principle" data-id="${c.id}">
+                <span style="font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(c.title || "未命名卡片")}</span>
+                <span class="muted" style="font-size:11.5px; flex-shrink:0;">+ 追加</span>
+              </button>
+            `,
+              )
+              .join("")}
+          </div>
+        `
+            : ""
+        }
+
+        <div class="task-section-label" style="margin:4px 0 2px;">或新建方法论卡片</div>
+        <form id="promote-new-principle-form" class="form-row" style="gap:6px;">
+          <input id="promote-new-title-input" type="text" placeholder="输入新卡片标题…" autocomplete="off" />
+          <button type="submit" class="btn btn-primary">新建并收入</button>
+        </form>
+      </div>
+    </div>
+  `;
 }
 
 function renderReviewView(): string {
@@ -1255,6 +1620,11 @@ function renderReviewView(): string {
                         <span class="muted" style="margin-right:4px;">${escapeHtml(m.date)}</span>
                         <span>${renderInlineMarkdown(m.summary)}</span>
                       </div>
+                      ${
+                        isInsight
+                          ? `<button class="btn btn-xs btn-ghost insight-promote-btn" data-action="open-promote-insight" data-id="${m.id}" title="沉淀到方法论卡片">→方法论</button>`
+                          : ""
+                      }
                       <button class="btn btn-xs btn-ghost btn-danger" data-action="delete-mistake" data-id="${m.id}">×</button>
                     </div>
                   `;
@@ -1318,7 +1688,7 @@ function parseHeadersText(raw: string): { headers: Record<string, string>; error
 
 function renderAboutView(): string {
   const info = state.appInfo;
-  const ver = info?.version ?? "0.2.0";
+  const ver = info?.version ?? "0.3.0";
   const check = state.updateCheck;
   const prog = state.updateProgress;
   const cfg = state.aiConfig;
@@ -1376,6 +1746,41 @@ function renderAboutView(): string {
               <button type="submit" class="btn btn-primary">保存 AI 设置</button>
             </div>
           </form>
+        </section>
+
+        <section class="card" id="data-package-card">
+          <div class="card-header">
+            <h2 class="card-title">数据包导入与导出</h2>
+            <span class="muted">打包全部笔记、任务、项目、复盘与本地图片（不含 AI 密钥）</span>
+          </div>
+
+          <div class="stack" style="gap:10px;">
+            <div class="muted" style="line-height:1.6;">
+              导出为标准 <code>.zip</code> 数据包，可直接跨设备迁移或定期备份；导入支持 <code>.zip</code> 数据包及 <code>flowbook-data.json</code>，每次导入前都会自动在本地 <code>backups/</code> 目录生成一份安全备份。
+            </div>
+
+            <div class="form-row-wrap">
+              <button type="button" class="btn btn-primary" data-action="export-data-package" ${state.dataPkgBusy ? "disabled" : ""}>
+                ${state.dataPkgBusy ? "处理中…" : "导出数据包 (.zip)"}
+              </button>
+              <button type="button" class="btn" data-action="import-data-merge" ${state.dataPkgBusy ? "disabled" : ""} title="保留当前本地记录，仅合并新增或更新时间更新的数据和图片">
+                合并导入
+              </button>
+              ${
+                state.confirmReplaceImport
+                  ? `<button type="button" class="btn btn-danger" style="border-color:var(--red);" data-action="confirm-import-replace" ${state.dataPkgBusy ? "disabled" : ""}>确认覆盖恢复?</button>
+                     <button type="button" class="btn btn-ghost" data-action="cancel-import-replace">取消</button>`
+                  : `<button type="button" class="btn btn-danger" data-action="ask-import-replace" ${state.dataPkgBusy ? "disabled" : ""} title="用备份包完整替换当前数据（替换前自动备份当前数据）">覆盖恢复</button>`
+              }
+              <button type="button" class="btn btn-ghost" data-action="open-data-folder">打开数据目录</button>
+            </div>
+
+            ${
+              state.dataPkgStatus
+                ? `<div class="update-status-box">${escapeHtml(state.dataPkgStatus)}</div>`
+                : ""
+            }
+          </div>
         </section>
 
         <section class="card">
@@ -1596,12 +2001,22 @@ function reorderIdList(ids: string[], fromId: string, toId: string, insertAfter:
   return filtered;
 }
 
+function renderLightbox(): string {
+  if (!state.lightboxSrc) return "";
+  return `
+    <div class="lightbox-backdrop" data-action="close-lightbox" title="点击或按 Esc 关闭">
+      <img class="lightbox-img" src="${escapeHtml(state.lightboxSrc)}" alt="preview" />
+    </div>
+  `;
+}
+
 function render() {
   const root = document.getElementById("app");
   if (!root) return;
 
   let body = "";
   if (state.view === "focus") body = renderFocusView();
+  else if (state.view === "principles") body = renderPrinciplesView();
   else if (state.view === "review") body = renderReviewView();
   else body = renderAboutView();
 
@@ -1611,6 +2026,8 @@ function render() {
       <main class="content">${body}</main>
       ${renderWaitModal()}
       ${renderProjectModal()}
+      ${renderPromoteInsightModal()}
+      ${renderLightbox()}
       ${state.toastText ? `<div class="toast">${escapeHtml(state.toastText)}</div>` : ""}
     </div>
   `;
@@ -1623,6 +2040,18 @@ function render() {
     activeEditor.focus();
     const len = activeEditor.value.length;
     activeEditor.setSelectionRange(len, len);
+  }
+  const activePrincipleContent = document.getElementById("active-principle-content") as HTMLTextAreaElement | null;
+  if (activePrincipleContent) {
+    const titleEl = document.getElementById("active-principle-title") as HTMLInputElement | null;
+    if (titleEl && (titleEl.value === "" || titleEl.value === "新方法论")) {
+      titleEl.focus();
+      titleEl.select();
+    } else {
+      activePrincipleContent.focus();
+      const len = activePrincipleContent.value.length;
+      activePrincipleContent.setSelectionRange(len, len);
+    }
   }
   const activeInline = (document.getElementById("active-task-editor") ||
     document.getElementById("active-parking-editor") ||
@@ -1752,6 +2181,12 @@ function bindHandlers() {
             .sort((a, b) => a.order - b.order)
             .map((p) => p.id);
           await FlowService.reorderParking(reorderIdList(activeIds, fromId, id, after));
+          await refreshData();
+        } else if (group === "principle") {
+          const cardIds = [...(state.snapshot.principles ?? [])]
+            .sort((a, b) => a.order - b.order)
+            .map((c) => c.id);
+          await FlowService.reorderPrinciples(reorderIdList(cardIds, fromId, id, after));
           await refreshData();
         }
       } catch (err) {
@@ -2051,7 +2486,8 @@ function bindHandlers() {
         action === "delete-custom-tag" ||
         action === "delete-project" ||
         action === "toggle-md-check" ||
-        action === "cycle-project"
+        action === "cycle-project" ||
+        action === "preview-image"
       ) {
         e.stopPropagation();
       }
@@ -2383,6 +2819,26 @@ function bindHandlers() {
           await refreshData();
           return;
         }
+        if (action === "preview-image") {
+          const src = el.dataset.src ?? "";
+          if (src) {
+            state.lightboxSrc = src;
+            render();
+          }
+          return;
+        }
+        if (action === "close-lightbox") {
+          state.lightboxSrc = null;
+          render();
+          return;
+        }
+        if (action === "pick-image") {
+          const url = await FlowService.pickImage();
+          if (url) {
+            await insertMarkdownImage(url, "image");
+          }
+          return;
+        }
         if (action === "add-empty-block") {
           const created = await FlowService.saveBlock("", state.selectedDate, "", state.selectedProjectId, "", "");
           clearInlineEdits();
@@ -2399,10 +2855,110 @@ function bindHandlers() {
         if (action === "toggle-md-check") {
           const bId = el.dataset.blockId ?? "";
           const lineIdx = Number(el.dataset.line ?? "-1");
+          if (lineIdx < 0) return;
+          if (bId.startsWith("principle:")) {
+            const cardId = bId.slice("principle:".length);
+            const card = (state.snapshot.principles ?? []).find((c) => c.id === cardId);
+            if (!card) return;
+            const nextContent = toggleChecklistLine(card.content, lineIdx);
+            await FlowService.savePrinciple(card.id, card.title, nextContent, card.color, card.projectId ?? "");
+            await refreshData();
+            return;
+          }
           const blk = state.snapshot.blocks.find((b) => b.id === bId);
-          if (!blk || lineIdx < 0) return;
+          if (!blk) return;
           const nextContent = toggleChecklistLine(blk.content, lineIdx);
           await FlowService.saveBlock(blk.id, blk.date, nextContent, blk.projectId ?? "", "", blk.parentId ?? "");
+          await refreshData();
+          return;
+        }
+        if (action === "filter-principles") {
+          state.principlesProjectFilter = id;
+          state.editingPrincipleId = null;
+          state.confirmDeletePrincipleId = null;
+          render();
+          return;
+        }
+        if (action === "add-principle") {
+          const projId =
+            state.principlesProjectFilter && state.principlesProjectFilter !== "__global__"
+              ? state.principlesProjectFilter
+              : "";
+          const created = await FlowService.savePrinciple("", "新方法论", "", "yellow", projId);
+          state.editingPrincipleId = created.id;
+          state.editingPrincipleColor = created.color || "yellow";
+          state.confirmDeletePrincipleId = null;
+          await refreshData();
+          return;
+        }
+        if (action === "edit-principle") {
+          if (hasActiveTextSelection()) return;
+          const card = (state.snapshot.principles ?? []).find((c) => c.id === id);
+          if (!card) return;
+          state.editingPrincipleId = card.id;
+          state.editingPrincipleColor = card.color || "yellow";
+          state.confirmDeletePrincipleId = null;
+          render();
+          return;
+        }
+        if (action === "cancel-edit-principle") {
+          state.editingPrincipleId = null;
+          render();
+          return;
+        }
+        if (action === "pick-principle-color") {
+          const color = el.dataset.color || "yellow";
+          state.editingPrincipleColor = color;
+          const cardEl = el.closest(".principle-card");
+          if (cardEl) {
+            cardEl.classList.remove("note-yellow", "note-paper", "note-blue", "note-green", "note-rose");
+            cardEl.classList.add(noteColorClass(color));
+            cardEl.querySelectorAll(".note-color-dot").forEach((dot) => {
+              dot.classList.toggle("selected", (dot as HTMLElement).dataset.color === color);
+            });
+          }
+          return;
+        }
+        if (action === "pop-principle") {
+          if (!id) return;
+          await AppService.openPrincipleWindow(id);
+          return;
+        }
+        if (action === "ask-delete-principle") {
+          state.confirmDeletePrincipleId = id;
+          render();
+          return;
+        }
+        if (action === "cancel-delete-principle") {
+          state.confirmDeletePrincipleId = null;
+          render();
+          return;
+        }
+        if (action === "confirm-delete-principle") {
+          if (!id) return;
+          if (state.editingPrincipleId === id) state.editingPrincipleId = null;
+          state.confirmDeletePrincipleId = null;
+          await FlowService.deletePrinciple(id);
+          showToast("已删除方法论卡片");
+          await refreshData();
+          return;
+        }
+        if (action === "open-promote-insight") {
+          state.promoteInsightId = id;
+          render();
+          return;
+        }
+        if (action === "close-promote-modal") {
+          state.promoteInsightId = null;
+          render();
+          return;
+        }
+        if (action === "append-insight-to-principle") {
+          const insight = state.snapshot.mistakes.find((m) => m.id === state.promoteInsightId);
+          if (!insight || !id) return;
+          const updated = await FlowService.appendToPrinciple(id, insight.summary);
+          state.promoteInsightId = null;
+          showToast(`已沉淀到「${updated.title}」`);
           await refreshData();
           return;
         }
@@ -2613,6 +3169,83 @@ function bindHandlers() {
         }
         if (action === "open-data-folder") {
           await FlowService.openDataFolder();
+          return;
+        }
+        if (action === "export-data-package") {
+          state.dataPkgBusy = true;
+          state.confirmReplaceImport = false;
+          render();
+          try {
+            const res = await FlowService.exportDataPackage();
+            state.dataPkgBusy = false;
+            if (res.canceled) {
+              render();
+              return;
+            }
+            const fileName = res.path.split(/[\\/]/).pop() || res.path;
+            state.dataPkgStatus = `已导出 ${fileName}（${res.projects} 个项目 · ${res.tasks} 条任务 · ${res.blocks} 个区块 · ${res.mistakes} 条复盘 · ${res.notes} 篇总结 · ${res.principles} 张方法论卡片 · ${res.images} 张图片）`;
+            showToast("数据包导出成功");
+          } catch (err) {
+            state.dataPkgBusy = false;
+            state.dataPkgStatus = `导出失败：${String(err).replace(/^Error:\s*/, "")}`;
+            showToast("数据包导出失败");
+          }
+          return;
+        }
+        if (action === "import-data-merge") {
+          state.dataPkgBusy = true;
+          state.confirmReplaceImport = false;
+          render();
+          try {
+            const res = await FlowService.importDataPackage("merge");
+            state.dataPkgBusy = false;
+            if (res.canceled) {
+              render();
+              return;
+            }
+            const fileName = res.path.split(/[\\/]/).pop() || res.path;
+            state.dataPkgStatus = `已合并导入 ${fileName}（包内含 ${res.projects} 个项目 · ${res.tasks} 条任务 · ${res.blocks} 个区块 · 新增 ${res.images} 张图片；导入前已自动备份到 backups/）`;
+            showToast("合并导入完成");
+            await refreshData();
+          } catch (err) {
+            state.dataPkgBusy = false;
+            state.dataPkgStatus = `导入失败：${String(err).replace(/^Error:\s*/, "")}`;
+            showToast("数据包导入失败");
+          }
+          return;
+        }
+        if (action === "ask-import-replace") {
+          state.confirmReplaceImport = true;
+          render();
+          return;
+        }
+        if (action === "cancel-import-replace") {
+          state.confirmReplaceImport = false;
+          render();
+          return;
+        }
+        if (action === "confirm-import-replace") {
+          state.dataPkgBusy = true;
+          state.confirmReplaceImport = false;
+          render();
+          try {
+            const res = await FlowService.importDataPackage("replace");
+            state.dataPkgBusy = false;
+            if (res.canceled) {
+              render();
+              return;
+            }
+            const fileName = res.path.split(/[\\/]/).pop() || res.path;
+            state.selectedProjectId = "";
+            state.editingBlockId = null;
+            state.dataPkgStatus = `已覆盖恢复 ${fileName}（${res.projects} 个项目 · ${res.tasks} 条任务 · ${res.blocks} 个区块 · ${res.images} 张图片；原数据已自动备份到 backups/）`;
+            showToast("覆盖恢复完成");
+            await refreshData();
+          } catch (err) {
+            state.dataPkgBusy = false;
+            state.dataPkgStatus = `恢复失败：${String(err).replace(/^Error:\s*/, "")}`;
+            showToast("覆盖恢复失败");
+          }
           return;
         }
         if (action === "check-updates") {
@@ -2836,6 +3469,107 @@ function bindHandlers() {
     };
   }
 
+  // Principle card inline editor form
+  const principleEditForm = root.querySelector<HTMLFormElement>("#principle-edit-form");
+  if (principleEditForm) {
+    const cardId = principleEditForm.dataset.id ?? "";
+    const titleEl = root.querySelector<HTMLInputElement>("#active-principle-title");
+    const contentEl = root.querySelector<HTMLTextAreaElement>("#active-principle-content");
+    const projEl = root.querySelector<HTMLSelectElement>("#active-principle-project");
+
+    const submitPrinciple = async () => {
+      const title = titleEl?.value.trim() || "未命名卡片";
+      const content = contentEl?.value ?? "";
+      const projectId = projEl?.value ?? "";
+      try {
+        state.editingPrincipleId = null;
+        await FlowService.savePrinciple(cardId, title, content, state.editingPrincipleColor, projectId);
+        showToast("方法论卡片已保存");
+        await refreshData();
+      } catch (err) {
+        showToast(`保存卡片失败：${String(err)}`);
+      }
+    };
+
+    principleEditForm.onsubmit = async (e) => {
+      e.preventDefault();
+      await submitPrinciple();
+    };
+
+    if (contentEl) {
+      contentEl.onkeydown = (e) => {
+        if (e.isComposing) return;
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          submitPrinciple();
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          state.editingPrincipleId = null;
+          render();
+          return;
+        }
+        if (e.key === "Tab") {
+          e.preventDefault();
+          const val = contentEl.value;
+          const start = contentEl.selectionStart;
+          const end = contentEl.selectionEnd;
+          if (e.shiftKey) {
+            const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+            if (val.slice(lineStart, lineStart + 2) === "  ") {
+              contentEl.value = val.slice(0, lineStart) + val.slice(lineStart + 2);
+              contentEl.setSelectionRange(Math.max(lineStart, start - 2), Math.max(lineStart, end - 2));
+            }
+          } else {
+            contentEl.value = val.slice(0, start) + "  " + val.slice(end);
+            contentEl.setSelectionRange(start + 2, start + 2);
+          }
+        }
+      };
+    }
+
+    if (titleEl) {
+      titleEl.onkeydown = (e) => {
+        if (e.isComposing) return;
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          submitPrinciple();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          state.editingPrincipleId = null;
+          render();
+        }
+      };
+    }
+  }
+
+  // Promote insight -> create new methodology card
+  const promoteNewForm = root.querySelector<HTMLFormElement>("#promote-new-principle-form");
+  if (promoteNewForm) {
+    promoteNewForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const insight = state.snapshot.mistakes.find((m) => m.id === state.promoteInsightId);
+      const titleInput = root.querySelector<HTMLInputElement>("#promote-new-title-input");
+      const title = titleInput?.value.trim() ?? "";
+      if (!insight || !title) return;
+      try {
+        const created = await FlowService.savePrinciple(
+          "",
+          title,
+          `- ${insight.summary}`,
+          "yellow",
+          insight.projectId ?? "",
+        );
+        state.promoteInsightId = null;
+        showToast(`已新建方法论「${created.title}」`);
+        await refreshData();
+      } catch (err) {
+        showToast(`新建卡片失败：${String(err)}`);
+      }
+    };
+  }
+
   // Save review note
   const saveNoteForm = root.querySelector<HTMLFormElement>("#save-note-form");
   if (saveNoteForm) {
@@ -3008,9 +3742,339 @@ async function initOrbMode() {
   window.addEventListener("focus", loadOrbStatus);
 }
 
-const isOrbMode = new URLSearchParams(window.location.search).get("mode") === "orb";
-if (isOrbMode) {
+async function initCardMode(cardId: string) {
+  document.documentElement.classList.add("card-mode");
+  document.body.classList.add("card-mode");
+
+  const root = document.getElementById("app");
+  if (!root) return;
+
+  let card: PrincipleCard | null = null;
+  let editing = false;
+  let pinned = true;
+  let lightboxSrc: string | null = null;
+  let saveTimer: number | null = null;
+  let saveStatus = "";
+
+  const loadCard = async () => {
+    try {
+      const snap = await FlowService.getSnapshot();
+      card = (snap.principles ?? []).find((c) => c.id === cardId) ?? null;
+    } catch {
+      card = null;
+    }
+    renderSticky();
+  };
+
+  try {
+    pinned = await AppService.isAlwaysOnTop();
+  } catch {
+    pinned = true;
+  }
+
+  const persistDraft = async (titleVal: string, contentVal: string) => {
+    if (!card) return;
+    const nextTitle = titleVal.trim() || "未命名卡片";
+    try {
+      card = await FlowService.savePrinciple(card.id, nextTitle, contentVal, card.color, card.projectId ?? "");
+      saveStatus = "已自动保存";
+      const st = root.querySelector<HTMLElement>("#sticky-save-status");
+      if (st) st.textContent = saveStatus;
+    } catch {
+      saveStatus = "保存失败";
+      const st = root.querySelector<HTMLElement>("#sticky-save-status");
+      if (st) st.textContent = saveStatus;
+    }
+  };
+
+  const scheduleAutoSave = (titleVal: string, contentVal: string) => {
+    saveStatus = "保存中…";
+    const st = root.querySelector<HTMLElement>("#sticky-save-status");
+    if (st) st.textContent = saveStatus;
+    if (saveTimer !== null) window.clearTimeout(saveTimer);
+    saveTimer = window.setTimeout(() => {
+      saveTimer = null;
+      persistDraft(titleVal, contentVal);
+    }, 450);
+  };
+
+  const finishEdit = async () => {
+    if (!editing) return;
+    const titleEl = root.querySelector<HTMLInputElement>("#sticky-title-input");
+    const areaEl = root.querySelector<HTMLTextAreaElement>("#sticky-textarea");
+    if (saveTimer !== null) {
+      window.clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    if (card && titleEl && areaEl) {
+      await persistDraft(titleEl.value, areaEl.value);
+    }
+    editing = false;
+    renderSticky();
+  };
+
+  const renderSticky = () => {
+    if (!card) {
+      root.innerHTML = `
+        <div class="sticky-win note-yellow">
+          <div class="sticky-topbar">
+            <span class="sticky-title">卡片已删除</span>
+            <div class="sticky-actions">
+              <button type="button" class="sticky-btn" id="sticky-close-btn" title="关闭窗口">×</button>
+            </div>
+          </div>
+          <div class="sticky-body">
+            <div class="muted">该卡片不存在或已被删除。</div>
+          </div>
+        </div>
+      `;
+      const closeBtn = document.getElementById("sticky-close-btn");
+      if (closeBtn) closeBtn.onclick = () => AppService.closeCurrentWindow();
+      return;
+    }
+
+    const colorCls = noteColorClass(card.color);
+    const swatch = noteColorSwatch(card.color);
+
+    root.innerHTML = `
+      <div class="sticky-win ${colorCls}">
+        <div class="sticky-topbar">
+          <span class="sticky-title" title="${escapeHtml(card.title)}">${escapeHtml(card.title || "未命名卡片")}</span>
+          <div class="sticky-actions">
+            <button type="button" class="sticky-color-btn" id="sticky-color-btn" style="background:${swatch}" title="切换便签颜色"></button>
+            <button type="button" class="sticky-btn ${pinned ? "active" : ""}" id="sticky-pin-btn" title="${pinned ? "已置顶（点击取消置顶）" : "置顶显示"}">📌</button>
+            <button type="button" class="sticky-btn ${editing ? "active" : ""}" id="sticky-edit-btn">${editing ? "完成" : "编辑"}</button>
+            <button type="button" class="sticky-btn" id="sticky-close-btn" title="关闭便签（数据保留在方法论页）">×</button>
+          </div>
+        </div>
+        ${
+          editing
+            ? `
+          <div class="sticky-edit-wrap">
+            <input id="sticky-title-input" class="sticky-title-input" type="text" value="${escapeHtml(card.title)}" placeholder="卡片标题…" autocomplete="off" />
+            <textarea id="sticky-textarea" class="sticky-textarea" placeholder="支持 Markdown：# 标题、- 列表、- [ ] 待办、**加粗**、==高亮==…">${escapeHtml(card.content)}</textarea>
+            <div class="sticky-foot">
+              <span>Tab 缩进 · ==高亮== · Esc 完成</span>
+              <span id="sticky-save-status">${escapeHtml(saveStatus || "自动保存")}</span>
+            </div>
+          </div>
+        `
+            : `
+          <div class="sticky-body" id="sticky-preview-body" title="双击编辑 · 拖选可直接复制">
+            ${renderMarkdownBlock(card.content, `principle:${card.id}`)}
+          </div>
+        `
+        }
+      </div>
+      ${
+        lightboxSrc
+          ? `<div class="lightbox-backdrop" id="sticky-lightbox" title="点击或按 Esc 关闭"><img class="lightbox-img" src="${escapeHtml(lightboxSrc)}" alt="preview" /></div>`
+          : ""
+      }
+    `;
+
+    const colorBtn = document.getElementById("sticky-color-btn");
+    if (colorBtn) {
+      colorBtn.onclick = async () => {
+        if (!card) return;
+        const nextColor = nextNoteColor(card.color);
+        const titleEl = root.querySelector<HTMLInputElement>("#sticky-title-input");
+        const areaEl = root.querySelector<HTMLTextAreaElement>("#sticky-textarea");
+        const t = editing && titleEl ? titleEl.value.trim() || "未命名卡片" : card.title;
+        const c = editing && areaEl ? areaEl.value : card.content;
+        try {
+          card = await FlowService.savePrinciple(card.id, t, c, nextColor, card.projectId ?? "");
+          renderSticky();
+        } catch {
+          // ignore
+        }
+      };
+    }
+
+    const pinBtn = document.getElementById("sticky-pin-btn");
+    if (pinBtn) {
+      pinBtn.onclick = async () => {
+        try {
+          pinned = await AppService.setAlwaysOnTop(!pinned);
+          renderSticky();
+        } catch {
+          // ignore
+        }
+      };
+    }
+
+    const editBtn = document.getElementById("sticky-edit-btn");
+    if (editBtn) {
+      editBtn.onclick = async () => {
+        if (editing) {
+          await finishEdit();
+        } else {
+          editing = true;
+          saveStatus = "自动保存";
+          renderSticky();
+        }
+      };
+    }
+
+    const closeBtn = document.getElementById("sticky-close-btn");
+    if (closeBtn) {
+      closeBtn.onclick = async () => {
+        if (editing) await finishEdit();
+        await AppService.closeCurrentWindow();
+      };
+    }
+
+    const lb = document.getElementById("sticky-lightbox");
+    if (lb) {
+      lb.onclick = () => {
+        lightboxSrc = null;
+        renderSticky();
+      };
+    }
+
+    if (editing) {
+      const titleEl = root.querySelector<HTMLInputElement>("#sticky-title-input");
+      const areaEl = root.querySelector<HTMLTextAreaElement>("#sticky-textarea");
+      if (areaEl) {
+        areaEl.focus();
+        const len = areaEl.value.length;
+        areaEl.setSelectionRange(len, len);
+        areaEl.oninput = () => scheduleAutoSave(titleEl?.value ?? card?.title ?? "", areaEl.value);
+        areaEl.onkeydown = (e) => {
+          if (e.isComposing) return;
+          if (e.key === "Escape" || (e.key === "Enter" && (e.ctrlKey || e.metaKey))) {
+            e.preventDefault();
+            finishEdit();
+            return;
+          }
+          if (e.key === "Tab") {
+            e.preventDefault();
+            const val = areaEl.value;
+            const start = areaEl.selectionStart;
+            const end = areaEl.selectionEnd;
+            if (e.shiftKey) {
+              const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+              if (val.slice(lineStart, lineStart + 2) === "  ") {
+                areaEl.value = val.slice(0, lineStart) + val.slice(lineStart + 2);
+                areaEl.setSelectionRange(Math.max(lineStart, start - 2), Math.max(lineStart, end - 2));
+              }
+            } else {
+              areaEl.value = val.slice(0, start) + "  " + val.slice(end);
+              areaEl.setSelectionRange(start + 2, start + 2);
+            }
+            scheduleAutoSave(titleEl?.value ?? card?.title ?? "", areaEl.value);
+          }
+        };
+      }
+      if (titleEl) {
+        titleEl.oninput = () => scheduleAutoSave(titleEl.value, areaEl?.value ?? card?.content ?? "");
+        titleEl.onkeydown = (e) => {
+          if (e.isComposing) return;
+          if (e.key === "Escape" || (e.key === "Enter" && (e.ctrlKey || e.metaKey))) {
+            e.preventDefault();
+            finishEdit();
+          }
+        };
+      }
+    } else {
+      const previewBody = document.getElementById("sticky-preview-body");
+      if (previewBody) {
+        previewBody.ondblclick = () => {
+          if (hasActiveTextSelection()) return;
+          editing = true;
+          saveStatus = "自动保存";
+          renderSticky();
+        };
+        previewBody.querySelectorAll<HTMLAnchorElement>("[data-external-url]").forEach((a) => {
+          a.onclick = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const url = a.dataset.externalUrl;
+            if (url) AppService.openExternal(url);
+          };
+        });
+        previewBody.querySelectorAll<HTMLElement>("[data-action='toggle-md-check']").forEach((el) => {
+          el.onclick = async (e) => {
+            e.stopPropagation();
+            if (!card) return;
+            const lineIdx = Number(el.dataset.line ?? "-1");
+            if (lineIdx < 0) return;
+            const nextContent = toggleChecklistLine(card.content, lineIdx);
+            card = await FlowService.savePrinciple(card.id, card.title, nextContent, card.color, card.projectId ?? "");
+            renderSticky();
+          };
+        });
+        previewBody.querySelectorAll<HTMLElement>("[data-action='preview-image']").forEach((el) => {
+          el.onclick = (e) => {
+            e.stopPropagation();
+            const src = el.dataset.src ?? "";
+            if (src) {
+              lightboxSrc = src;
+              renderSticky();
+            }
+          };
+        });
+      }
+    }
+  };
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && lightboxSrc) {
+      lightboxSrc = null;
+      renderSticky();
+    }
+  });
+
+  window.addEventListener("paste", async (e) => {
+    if (!editing) return;
+    const areaEl = root.querySelector<HTMLTextAreaElement>("#sticky-textarea");
+    const titleEl = root.querySelector<HTMLInputElement>("#sticky-title-input");
+    if (!areaEl) return;
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    let imageFile: File | null = null;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it && it.type.startsWith("image/")) {
+        imageFile = it.getAsFile();
+        if (imageFile) break;
+      }
+    }
+    if (!imageFile) return;
+    e.preventDefault();
+    try {
+      const base64 = await fileToBase64(imageFile);
+      const url = await FlowService.saveImageBytes(imageFile.name || "paste.png", base64);
+      const md = `![image](${url})`;
+      const start = areaEl.selectionStart;
+      const end = areaEl.selectionEnd;
+      const val = areaEl.value;
+      const prefix = start > 0 && val[start - 1] !== "\n" ? "\n" : "";
+      areaEl.value = val.slice(0, start) + prefix + md + val.slice(end);
+      const pos = start + prefix.length + md.length;
+      areaEl.setSelectionRange(pos, pos);
+      scheduleAutoSave(titleEl?.value ?? card?.title ?? "", areaEl.value);
+    } catch {
+      // ignore
+    }
+  });
+
+  events.principlesChanged.on((changedId) => {
+    if (changedId && changedId !== cardId) return;
+    if (!editing) {
+      loadCard();
+    }
+  });
+
+  await loadCard();
+}
+
+const urlParams = new URLSearchParams(window.location.search);
+const windowMode = urlParams.get("mode");
+if (windowMode === "orb") {
   initOrbMode();
+} else if (windowMode === "card") {
+  initCardMode(urlParams.get("id") ?? "");
 } else {
   init();
 }

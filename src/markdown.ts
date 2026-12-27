@@ -1,20 +1,58 @@
+import { isMyGo, runtime } from "mygo-runtime";
 import { escapeHtml } from "./utils";
 
-/** Renders safe inline Markdown (bold, italic, strike, inline code, links). */
+/** Maps portable fbimg:// URLs and safe http(s)/data:image URLs to WebView-loadable image src. */
+export function resolveImageSrc(rawSrc: string): string | null {
+  const src = rawSrc.trim();
+  if (!src) return null;
+  if (src.startsWith("fbimg://")) {
+    const file = src.slice("fbimg://".length).replace(/^\/+/, "");
+    if (!file || file.includes("/") || file.includes("\\") || file.includes("..")) {
+      return null;
+    }
+    const isWin = isMyGo() && runtime().platform === "win32";
+    return isWin ? `http://fbimg.localhost/${encodeURIComponent(file)}` : `fbimg://localhost/${encodeURIComponent(file)}`;
+  }
+  if (/^https?:\/\//i.test(src) || /^data:image\/(png|jpeg|jpg|gif|webp|bmp|svg\+xml);base64,/i.test(src)) {
+    return src;
+  }
+  return null;
+}
+
+/** Renders safe inline Markdown (images, links, bold, italic, strike, inline code). */
 export function renderInlineMarkdown(raw: string): string {
+  const tokens: string[] = [];
+  const stash = (html: string) => {
+    const idx = tokens.length;
+    tokens.push(html);
+    return `\u0000TOK${idx}\u0000`;
+  };
+
   // Preserve inline code spans first so markers inside backticks aren't parsed.
-  const codeTokens: string[] = [];
-  let text = escapeHtml(raw).replace(/`([^`\n]+)`/g, (_, code: string) => {
-    const idx = codeTokens.length;
-    codeTokens.push(`<code class="md-inline-code">${code}</code>`);
-    return `\u0000CODE${idx}\u0000`;
+  let text = escapeHtml(raw).replace(/`([^`\n]+)`/g, (_, code: string) =>
+    stash(`<code class="md-inline-code">${code}</code>`),
+  );
+
+  // Images ![alt](url) — parse BEFORE links so ![...] isn't eaten by [...]
+  text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (full, alt: string, rawUrl: string) => {
+    const unescapedUrl = rawUrl.replaceAll("&amp;", "&");
+    const resolved = resolveImageSrc(unescapedUrl);
+    if (!resolved) return full;
+    const safeSrc = escapeHtml(resolved);
+    return stash(
+      `<img class="md-img md-img-inline" src="${safeSrc}" alt="${alt}" loading="lazy" data-action="preview-image" data-src="${safeSrc}" title="点击查看大图" />`,
+    );
   });
 
   // Links [label](https://...)
   text = text.replace(
     /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-    '<a class="md-link" href="$2" data-external-url="$2">$1</a>',
+    (_, label: string, url: string) =>
+      stash(`<a class="md-link" href="${url}" data-external-url="${url}">${label}</a>`),
   );
+
+  // Highlight ==text==
+  text = text.replace(/==([^=\n]+)==/g, '<mark class="md-mark">$1</mark>');
   // Bold **text**
   text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   // Strikethrough ~~text~~
@@ -22,15 +60,16 @@ export function renderInlineMarkdown(raw: string): string {
   // Italic *text*
   text = text.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
 
-  // Restore code tokens
-  text = text.replace(/\u0000CODE(\d+)\u0000/g, (_, i: string) => codeTokens[Number(i)] ?? "");
+  // Restore stashed HTML tokens
+  text = text.replace(/\u0000TOK(\d+)\u0000/g, (_, i: string) => tokens[Number(i)] ?? "");
   return text;
 }
 
 /**
  * Renders a Markdown block into clean HTML.
- * Supports headings (#/##/###), checklists (- [ ] / - [x]), bullet/ordered lists,
- * blockquotes (>), horizontal rules (---), fenced code blocks (```), and inline formatting.
+ * Supports headings (#/##/###), images (![alt](url)), checklists (- [ ] / - [x]),
+ * nested bullet/ordered lists, blockquotes (>), horizontal rules (---),
+ * fenced code blocks (```), and inline formatting.
  */
 export function renderMarkdownBlock(raw: string, blockId: string): string {
   const normalized = raw.replace(/\r\n/g, "\n");
@@ -47,7 +86,6 @@ export function renderMarkdownBlock(raw: string, blockId: string): string {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
 
-    // Fenced code block toggle
     const fenceMatch = line.match(/^```(.*)$/);
     if (fenceMatch) {
       if (!inCode) {
@@ -78,6 +116,21 @@ export function renderMarkdownBlock(raw: string, blockId: string): string {
     if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
       out.push(`<hr class="md-hr" />`);
       continue;
+    }
+
+    // Standalone image line ![alt](url)
+    const imgMatch = trimmed.match(/^!\[([^\]]*)\]\(([^)\s]+)\)$/);
+    if (imgMatch) {
+      const alt = imgMatch[1] ?? "";
+      const resolved = resolveImageSrc(imgMatch[2] ?? "");
+      if (resolved) {
+        const safeSrc = escapeHtml(resolved);
+        const caption = alt && alt !== "image" ? `<figcaption class="md-figcaption">${escapeHtml(alt)}</figcaption>` : "";
+        out.push(
+          `<figure class="md-figure"><img class="md-img" src="${safeSrc}" alt="${escapeHtml(alt)}" loading="lazy" data-action="preview-image" data-src="${safeSrc}" title="点击查看大图" />${caption}</figure>`,
+        );
+        continue;
+      }
     }
 
     const hMatch = line.match(/^(#{1,3})\s+(.*)$/);
@@ -129,7 +182,6 @@ export function renderMarkdownBlock(raw: string, blockId: string): string {
     out.push(`<p class="md-p">${renderInlineMarkdown(line)}</p>`);
   }
 
-  // Unclosed code fence
   if (inCode) {
     out.push(`<pre class="md-code-block"><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`);
   }

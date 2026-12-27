@@ -825,6 +825,54 @@ body,
   cursor: pointer;
 }
 
+.md-figure {
+  margin: 4px 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.md-img {
+  display: block;
+  max-width: 100%;
+  max-height: 280px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  object-fit: contain;
+  cursor: zoom-in;
+  background: var(--bg);
+}
+
+.md-img-inline {
+  margin: 4px 0;
+}
+
+.md-figcaption {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.78);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 90;
+  padding: 24px;
+  cursor: zoom-out;
+}
+
+.lightbox-img {
+  max-width: 92vw;
+  max-height: 90vh;
+  border-radius: 8px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.45);
+  object-fit: contain;
+}
+
 .md-spacer {
   height: 6px;
 }
@@ -2088,4 +2136,461 @@ textarea {
 .shell.compact .block-children {
   margin-left: 12px;
   padding-left: 8px;
+}
+
+/* Inline Highlight ==text== */
+.md-mark {
+  background: light-dark(#fef08a, rgba(250, 204, 21, 0.28));
+  color: light-dark(#713f12, #fef08a);
+  padding: 0 3px;
+  border-radius: 3px;
+  font-weight: 500;
+}
+
+/* Sticky Note Color Themes (shared by Methodology cards and Pop-out Windows) */
+.note-yellow {
+  --note-bg: light-dark(#fefce8, #272315);
+  --note-head-bg: light-dark(#fef3c7, #332c19);
+  --note-border: light-dark(#ead58a, #544723);
+  --note-text: light-dark(#292211, #f5eed8);
+  --note-muted: light-dark(#7c6a38, #b5a67c);
+}
+
+.note-paper {
+  --note-bg: light-dark(#ffffff, #1b1f28);
+  --note-head-bg: light-dark(#f5f7fa, #222733);
+  --note-border: light-dark(#e3e7ef, #2e3444);
+  --note-text: light-dark(#171b26, #edf0f7);
+  --note-muted: light-dark(#768196, #8b96ab);
+}
+
+.note-blue {
+  --note-bg: light-dark(#f0f7ff, #162131);
+  --note-head-bg: light-dark(#dbeafe, #1c2c42);
+  --note-border: light-dark(#bfdbfe, #2b4566);
+  --note-text: light-dark(#16253b, #e4effd);
+  --note-muted: light-dark(#4e6b91, #8faad1);
+}
+
+.note-green {
+  --note-bg: light-dark(#ecfdf5, #142620);
+  --note-head-bg: light-dark(#d1fae5, #1a342b);
+  --note-border: light-dark(#a7f3d0, #254d3e);
+  --note-text: light-dark(#122b22, #e2f7ee);
+  --note-muted: light-dark(#3f7360, #85b8a4);
+}
+
+.note-rose {
+  --note-bg: light-dark(#fff1f2, #2a181e);
+  --note-head-bg: light-dark(#ffe4e6, #381f27);
+  --note-border: light-dark(#fecdd3, #592e3a);
+  --note-text: light-dark(#361720, #fae6ea);
+  --note-muted: light-dark(#8f5262, #c48e9c);
+}
+
+/* Methodology Card Wall */
+.principles-page {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 12px 20px 18px;
+  gap: 12px;
+}
+
+.principles-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.principles-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 2px 2px 18px;
+}
+
+.principles-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+
+.principle-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--note-bg);
+  color: var(--note-text);
+  border: 1px solid var(--note-border);
+  border-radius: 11px;
+  overflow: hidden;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+  transition: box-shadow 0.14s ease, border-color 0.14s ease;
+}
+
+.principle-card:hover {
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08);
+}
+
+.principle-card.is-dragging {
+  opacity: 0.55;
+}
+
+.principle-card.drop-before {
+  box-shadow: 0 -3px 0 0 var(--accent);
+}
+
+.principle-card.drop-after {
+  box-shadow: 0 3px 0 0 var(--accent);
+}
+
+.principle-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px 7px 8px;
+  background: var(--note-head-bg);
+  border-bottom: 1px solid var(--note-border);
+}
+
+.principle-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.principle-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--note-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.principle-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.principle-icon-btn {
+  border: none;
+  background: transparent;
+  color: var(--note-muted);
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.principle-icon-btn:hover {
+  background: light-dark(rgba(0, 0, 0, 0.07), rgba(255, 255, 255, 0.1));
+  color: var(--note-text);
+}
+
+.principle-icon-btn.danger:hover {
+  color: var(--red);
+  background: var(--red-soft);
+}
+
+.principle-card-body {
+  padding: 11px 14px 13px;
+  font-size: 13px;
+  line-height: 1.62;
+  user-select: text;
+  cursor: text;
+  min-height: 76px;
+}
+
+.principle-card-body .md-empty {
+  color: var(--note-muted);
+}
+
+.principle-editor-form {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 13px 12px;
+}
+
+.principle-title-input {
+  width: 100%;
+  border: 1px solid var(--note-border);
+  background: light-dark(rgba(255, 255, 255, 0.72), rgba(0, 0, 0, 0.22));
+  color: var(--note-text);
+  border-radius: 6px;
+  padding: 6px 9px;
+  font-size: 13.5px;
+  font-weight: 600;
+  font-family: inherit;
+  outline: none;
+}
+
+.principle-title-input:focus,
+.principle-content-input:focus {
+  border-color: var(--accent);
+}
+
+.principle-editor-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.note-color-dots {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.note-color-dot {
+  width: 17px;
+  height: 17px;
+  border-radius: 999px;
+  border: 1.5px solid light-dark(rgba(0, 0, 0, 0.18), rgba(255, 255, 255, 0.26));
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.12s ease;
+}
+
+.note-color-dot:hover {
+  transform: scale(1.12);
+}
+
+.note-color-dot.selected {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.principle-content-input {
+  width: 100%;
+  min-height: 170px;
+  resize: vertical;
+  border: 1px solid var(--note-border);
+  background: light-dark(rgba(255, 255, 255, 0.72), rgba(0, 0, 0, 0.22));
+  color: var(--note-text);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 13px;
+  line-height: 1.6;
+  font-family: inherit;
+  outline: none;
+}
+
+.principle-editor-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.principle-empty-state {
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  padding: 40px 24px;
+  text-align: center;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+/* Promote Insight -> Principle Modal */
+.insight-promote-btn {
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  white-space: nowrap;
+}
+
+.mistake-mini-row:hover .insight-promote-btn,
+.insight-promote-btn:focus-visible {
+  opacity: 1;
+}
+
+.promote-quote {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--bg);
+  border-left: 3px solid var(--accent);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.promote-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.promote-card-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--note-border);
+  background: var(--note-bg);
+  color: var(--note-text);
+  cursor: pointer;
+  font-size: 13px;
+  font-family: inherit;
+}
+
+.promote-card-option:hover {
+  border-color: var(--accent);
+}
+
+/* Standalone Desktop Sticky-Note Window (/?mode=card&id=...) */
+html.card-mode,
+body.card-mode {
+  background: transparent;
+}
+
+.sticky-win {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--note-bg);
+  color: var(--note-text);
+  border: 1px solid var(--note-border);
+  overflow: hidden;
+}
+
+.sticky-topbar {
+  --app-region: drag;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  height: 36px;
+  padding: 0 7px 0 11px;
+  background: var(--note-head-bg);
+  border-bottom: 1px solid var(--note-border);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.sticky-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--note-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.sticky-actions {
+  --app-region: no-drag;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.sticky-btn {
+  border: none;
+  background: transparent;
+  color: var(--note-muted);
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.sticky-btn:hover {
+  background: light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.12));
+  color: var(--note-text);
+}
+
+.sticky-btn.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.sticky-color-btn {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  border: 1.5px solid light-dark(rgba(0, 0, 0, 0.24), rgba(255, 255, 255, 0.3));
+  cursor: pointer;
+  padding: 0;
+  margin: 0 3px;
+}
+
+.sticky-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 11px 14px 14px;
+  font-size: 13px;
+  line-height: 1.64;
+  user-select: text;
+}
+
+.sticky-edit-wrap {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  padding: 10px 12px 8px;
+  gap: 8px;
+  overflow: hidden;
+}
+
+.sticky-title-input {
+  width: 100%;
+  border: none;
+  border-bottom: 1px solid var(--note-border);
+  background: transparent;
+  color: var(--note-text);
+  font-size: 14px;
+  font-weight: 650;
+  padding: 2px 0 6px;
+  font-family: inherit;
+  outline: none;
+}
+
+.sticky-textarea {
+  flex: 1;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--note-text);
+  font-size: 13px;
+  line-height: 1.62;
+  font-family: inherit;
+  resize: none;
+  outline: none;
+}
+
+.sticky-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--note-muted);
+  padding-top: 4px;
+  border-top: 1px solid var(--note-border);
+  flex-shrink: 0;
 }

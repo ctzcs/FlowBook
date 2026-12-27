@@ -3,7 +3,10 @@ package main
 import (
 	_ "embed"
 	"log"
+	"net/url"
 	"runtime"
+	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/updater"
@@ -27,6 +30,7 @@ func main() {
 		Language: "zh-Hans",
 	}))
 	mygo.BindWindowControls()
+	registerImageProtocol()
 
 	flowService := NewFlowService()
 	appService := NewAppService()
@@ -35,10 +39,32 @@ func main() {
 	mygo.Bind(appService)
 	mygo.Bind(aiService)
 
+	var winMu sync.Mutex
 	var mainWin *mygo.Window
 	var floatWin *mygo.Window
+	cardWins := map[string]*mygo.Window{}
 	var tray *mygo.Tray
 	var quitting bool
+
+	ensureFloatVisible := func(w *mygo.Window, size int) {
+		if w == nil {
+			return
+		}
+		x, y := w.Position()
+		cx, cy := x+size/2, y+size/2
+		visible := false
+		for _, d := range mygo.Screen.Displays() {
+			wa := d.WorkArea
+			if cx >= wa.X && cx <= wa.X+wa.Width && cy >= wa.Y && cy <= wa.Y+wa.Height {
+				visible = true
+				break
+			}
+		}
+		if !visible {
+			wa := mygo.Screen.PrimaryDisplay().WorkArea
+			w.SetPosition(wa.X+wa.Width-size-24, wa.Y+wa.Height-size-72)
+		}
+	}
 
 	app.OnBeforeQuit(func(*mygo.QuitEvent) {
 		quitting = true
@@ -52,7 +78,12 @@ func main() {
 			UpdateStateChanged.Broadcast(appService.buildAppInfo())
 		})
 
+		var minimizeToFloat func()
+
 		openMainWindow := func() {
+			winMu.Lock()
+			defer winMu.Unlock()
+			appService.markRestored()
 			if floatWin != nil {
 				floatWin.Hide()
 			}
@@ -74,6 +105,27 @@ func main() {
 				StateKey:        "main",
 				URL:             "/",
 			})
+			mainWin.OnBlur(func() {
+				// In mini/compact mode (when not pinned and not minimized), clicking outside collapses to the floating orb.
+				if quitting || !appService.isCompactMode() || appService.inRestoreGrace() {
+					return
+				}
+				go func() {
+					time.Sleep(150 * time.Millisecond)
+					if quitting || !appService.isCompactMode() || appService.inRestoreGrace() {
+						return
+					}
+					winMu.Lock()
+					mw := mainWin
+					winMu.Unlock()
+					if mw == nil {
+						return
+					}
+					if mw.IsVisible() && !mw.IsMinimized() && !mw.IsFocused() && !mw.IsAlwaysOnTop() && minimizeToFloat != nil {
+						minimizeToFloat()
+					}
+				}()
+			})
 			mainWin.OnClose(func(e *mygo.CloseEvent) {
 				// Minimize to system tray instead of exiting when clicking the close button.
 				if !quitting && tray != nil {
@@ -82,19 +134,93 @@ func main() {
 				}
 			})
 			mainWin.OnClosed(func() {
+				winMu.Lock()
 				mainWin = nil
-				if floatWin != nil {
-					fw := floatWin
-					floatWin = nil
+				fw := floatWin
+				floatWin = nil
+				var cws []*mygo.Window
+				for k, w := range cardWins {
+					cws = append(cws, w)
+					delete(cardWins, k)
+				}
+				winMu.Unlock()
+				if fw != nil {
 					fw.Close()
+				}
+				for _, w := range cws {
+					w.Close()
 				}
 			})
 		}
 
-		minimizeToFloat := func() {
+		openCardWindow := func(cardID string) {
+			winMu.Lock()
+			if existing, ok := cardWins[cardID]; ok && existing != nil {
+				winMu.Unlock()
+				existing.Show()
+				existing.Restore()
+				existing.Focus()
+				return
+			}
+			// Stagger newly popped sticky notes slightly so multiple notes don't overlap identically.
+			offset := len(cardWins) * 26
+			d := mygo.Screen.PrimaryDisplay().WorkArea
+			const cardW, cardH = 330, 420
+			x := d.X + d.Width - cardW - 40 - offset
+			y := d.Y + 80 + offset
+			if x < d.X+20 {
+				x = d.X + 40
+			}
+			if y+cardH > d.Y+d.Height-20 {
+				y = d.Y + 40
+			}
+			w := mygo.NewWindow(mygo.WindowOptions{
+				Title:           "FlowBook · 便签",
+				URL:             "/?mode=card&id=" + url.QueryEscape(cardID),
+				Width:           cardW,
+				Height:          cardH,
+				MinWidth:        240,
+				MinHeight:       220,
+				X:               x,
+				Y:               y,
+				Frameless:       true,
+				AlwaysOnTop:     true,
+				BackgroundColor: "light-dark(#fef9c3, #2b2718)",
+				StateKey:        "card-" + cardID,
+			})
+			cardWins[cardID] = w
+			winMu.Unlock()
+
+			w.OnClosed(func() {
+				winMu.Lock()
+				if cardWins[cardID] == w {
+					delete(cardWins, cardID)
+				}
+				winMu.Unlock()
+			})
+		}
+
+		flowService.mu.Lock()
+		flowService.onPrinciplesChanged = func(id string, deleted bool) {
+			PrinciplesChanged.Broadcast(id)
+			if deleted && id != "" {
+				winMu.Lock()
+				cw := cardWins[id]
+				delete(cardWins, id)
+				winMu.Unlock()
+				if cw != nil {
+					cw.Close()
+				}
+			}
+		}
+		flowService.mu.Unlock()
+
+		minimizeToFloat = func() {
+			winMu.Lock()
+			defer winMu.Unlock()
+			const orbSize = 72
 			if floatWin == nil {
 				d := mygo.Screen.PrimaryDisplay()
-				const orbSize = 72
 				x := d.WorkArea.X + d.WorkArea.Width - orbSize - 24
 				y := d.WorkArea.Y + d.WorkArea.Height - orbSize - 72
 				floatWin = mygo.NewWindow(mygo.WindowOptions{
@@ -114,10 +240,16 @@ func main() {
 					StateKey:        "float-orb",
 				})
 				floatWin.OnClosed(func() {
+					winMu.Lock()
 					floatWin = nil
+					winMu.Unlock()
 				})
+				ensureFloatVisible(floatWin, orbSize)
+				floatWin.SetAlwaysOnTop(true)
 			} else {
+				ensureFloatVisible(floatWin, orbSize)
 				floatWin.Show()
+				floatWin.SetAlwaysOnTop(true)
 			}
 			if mainWin != nil {
 				mainWin.Hide()
@@ -135,6 +267,7 @@ func main() {
 		appService.mu.Lock()
 		appService.minimizeToFloatFn = minimizeToFloat
 		appService.restoreFromFloatFn = openMainWindow
+		appService.openCardWindowFn = openCardWindow
 		appService.mu.Unlock()
 
 		app.OnSecondInstance(func(_ []string, _ string) {

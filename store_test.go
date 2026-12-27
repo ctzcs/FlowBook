@@ -127,4 +127,35 @@ func TestFlowServiceWorkflow(t *testing.T) {
 	if len(snap3.Tasks) != 2 {
 		t.Fatalf("expected cascade delete to leave 2 tasks, got %d", len(snap3.Tasks))
 	}
+
+	// SaveImageBytes stores image under <PathUserData>/images and returns fbimg:// URL.
+	pngHeader := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
+	imgURL, err := svc2.SaveImageBytes("shot.png", pngHeader)
+	if err != nil || !strings.HasPrefix(imgURL, "fbimg://img_") || !strings.HasSuffix(imgURL, ".png") {
+		t.Fatalf("SaveImageBytes failed: err=%v url=%q", err, imgURL)
+	}
+
+	// Methodology / PrincipleCard CRUD, append, reorder, and delete.
+	c1, err := svc2.SavePrinciple("", "五步法", "1. Clarify\n2. Simplify", "yellow", projA.ID)
+	if err != nil || c1.Color != "yellow" || c1.ProjectID != projA.ID {
+		t.Fatalf("SavePrinciple c1 failed: err=%v card=%+v", err, c1)
+	}
+	c2, err := svc2.SavePrinciple("", "遇到问题时", "- 尝试 ==Reframe!==", "blue", "")
+	if err != nil {
+		t.Fatalf("SavePrinciple c2 failed: %v", err)
+	}
+	c1Appended, err := svc2.AppendToPrinciple(c1.ID, "3. Optimise")
+	if err != nil || !strings.Contains(c1Appended.Content, "- 3. Optimise") {
+		t.Fatalf("AppendToPrinciple failed: err=%v card=%+v", err, c1Appended)
+	}
+	if err := svc2.ReorderPrinciples([]string{c2.ID, c1.ID}); err != nil {
+		t.Fatalf("ReorderPrinciples failed: %v", err)
+	}
+	if err := svc2.DeletePrinciple(c2.ID); err != nil {
+		t.Fatalf("DeletePrinciple failed: %v", err)
+	}
+	snap4, _ := svc2.GetSnapshot()
+	if len(snap4.Principles) != 1 || snap4.Principles[0].ID != c1.ID {
+		t.Fatalf("unexpected principles after delete: %+v", snap4.Principles)
+	}
 }

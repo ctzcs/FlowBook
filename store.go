@@ -108,29 +108,43 @@ type NoteEntry struct {
 	UpdatedAt string `json:"updatedAt"`
 }
 
+// PrincipleCard is a high-density methodology / playbook card (Sticky Note style).
+type PrincipleCard struct {
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Content   string `json:"content"`
+	Color     string `json:"color"` // "yellow" | "paper" | "blue" | "green" | "rose"
+	ProjectID string `json:"projectId,omitempty"`
+	Order     int    `json:"order"`
+	CreatedAt string `json:"createdAt"`
+	UpdatedAt string `json:"updatedAt"`
+}
+
 // StoreSnapshot is the full persisted state returned to the frontend.
 type StoreSnapshot struct {
-	Projects   []Project     `json:"projects"`
-	Tasks      []Task        `json:"tasks"`
-	Blocks     []NoteBlock   `json:"blocks"`
-	Parking    []ParkingItem `json:"parking"`
-	Mistakes   []Mistake     `json:"mistakes"`
-	Rules      []Rule        `json:"rules"`
-	Notes      []NoteEntry   `json:"notes"`
-	CustomTags []string      `json:"customTags"`
-	DataPath   string        `json:"dataPath"`
+	Projects   []Project       `json:"projects"`
+	Tasks      []Task          `json:"tasks"`
+	Blocks     []NoteBlock     `json:"blocks"`
+	Parking    []ParkingItem   `json:"parking"`
+	Mistakes   []Mistake       `json:"mistakes"`
+	Rules      []Rule          `json:"rules"`
+	Notes      []NoteEntry     `json:"notes"`
+	Principles []PrincipleCard `json:"principles"`
+	CustomTags []string        `json:"customTags"`
+	DataPath   string          `json:"dataPath"`
 }
 
 type persistedData struct {
-	SchemaVersion int           `json:"schemaVersion"`
-	Projects      []Project     `json:"projects"`
-	Tasks         []Task        `json:"tasks"`
-	Blocks        []NoteBlock   `json:"blocks"`
-	Parking       []ParkingItem `json:"parking"`
-	Mistakes      []Mistake     `json:"mistakes"`
-	Rules         []Rule        `json:"rules"`
-	Notes         []NoteEntry   `json:"notes"`
-	CustomTags    []string      `json:"customTags"`
+	SchemaVersion int             `json:"schemaVersion"`
+	Projects      []Project       `json:"projects"`
+	Tasks         []Task          `json:"tasks"`
+	Blocks        []NoteBlock     `json:"blocks"`
+	Parking       []ParkingItem   `json:"parking"`
+	Mistakes      []Mistake       `json:"mistakes"`
+	Rules         []Rule          `json:"rules"`
+	Notes         []NoteEntry     `json:"notes"`
+	Principles    []PrincipleCard `json:"principles"`
+	CustomTags    []string        `json:"customTags"`
 }
 
 var projectPalette = []string{
@@ -143,12 +157,13 @@ var projectPalette = []string{
 	"#ef4444", // red
 }
 
-// FlowService exposes focus, projects, draggable Markdown blocks, parking lot, mistakes, rules, and review persistence.
+// FlowService exposes focus, projects, draggable Markdown blocks, parking lot, mistakes, principles, and review persistence.
 type FlowService struct {
-	mu       sync.Mutex
-	loaded   bool
-	dataPath string
-	data     persistedData
+	mu                  sync.Mutex
+	loaded              bool
+	dataPath            string
+	data                persistedData
+	onPrinciplesChanged func(id string, deleted bool)
 }
 
 func NewFlowService() *FlowService {
@@ -197,6 +212,9 @@ func (s *FlowService) ensureLoadedLocked() error {
 	}
 	if parsed.Notes == nil {
 		parsed.Notes = []NoteEntry{}
+	}
+	if parsed.Principles == nil {
+		parsed.Principles = []PrincipleCard{}
 	}
 	if parsed.CustomTags == nil {
 		parsed.CustomTags = []string{}
@@ -254,6 +272,7 @@ func defaultSeedData() persistedData {
 		Mistakes:      []Mistake{},
 		Rules:         []Rule{},
 		Notes:         []NoteEntry{},
+		Principles:    []PrincipleCard{},
 		CustomTags:    []string{},
 	}
 }
@@ -298,6 +317,7 @@ func (s *FlowService) GetSnapshot() (StoreSnapshot, error) {
 		Mistakes:   slices.Clone(s.data.Mistakes),
 		Rules:      slices.Clone(s.data.Rules),
 		Notes:      slices.Clone(s.data.Notes),
+		Principles: slices.Clone(s.data.Principles),
 		CustomTags: slices.Clone(s.data.CustomTags),
 		DataPath:   s.dataPath,
 	}, nil
@@ -407,6 +427,11 @@ func (s *FlowService) DeleteProject(id string) error {
 	for i := range s.data.Mistakes {
 		if s.data.Mistakes[i].ProjectID == id {
 			s.data.Mistakes[i].ProjectID = ""
+		}
+	}
+	for i := range s.data.Principles {
+		if s.data.Principles[i].ProjectID == id {
+			s.data.Principles[i].ProjectID = ""
 		}
 	}
 	return s.saveLocked()
@@ -1348,6 +1373,166 @@ func (s *FlowService) ExportReviewMarkdown(title, startDate, endDate, noteKey st
 	}
 
 	return b.String(), nil
+}
+
+// ---- Principles / Methodology Sticky Cards ----
+
+func (s *FlowService) notifyPrinciples(id string, deleted bool) {
+	s.mu.Lock()
+	fn := s.onPrinciplesChanged
+	s.mu.Unlock()
+	if fn != nil {
+		fn(id, deleted)
+	}
+}
+
+// SavePrinciple creates a new methodology card (when id == "") or updates an existing card.
+func (s *FlowService) SavePrinciple(id, title, content, color, projectID string) (PrincipleCard, error) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		title = "未命名方法论"
+	}
+	color = strings.TrimSpace(color)
+	if color == "" {
+		color = "yellow"
+	}
+	projectID = strings.TrimSpace(projectID)
+
+	s.mu.Lock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		s.mu.Unlock()
+		return PrincipleCard{}, err
+	}
+	now := time.Now().Format(time.RFC3339)
+
+	if id != "" {
+		idx := slices.IndexFunc(s.data.Principles, func(c PrincipleCard) bool { return c.ID == id })
+		if idx < 0 {
+			s.mu.Unlock()
+			return PrincipleCard{}, errors.New("未找到对应方法论卡片")
+		}
+		s.data.Principles[idx].Title = title
+		s.data.Principles[idx].Content = content
+		s.data.Principles[idx].Color = color
+		s.data.Principles[idx].ProjectID = projectID
+		s.data.Principles[idx].UpdatedAt = now
+		card := s.data.Principles[idx]
+		err := s.saveLocked()
+		s.mu.Unlock()
+		if err != nil {
+			return PrincipleCard{}, err
+		}
+		s.notifyPrinciples(card.ID, false)
+		return card, nil
+	}
+
+	maxOrd := -1
+	for _, c := range s.data.Principles {
+		if c.Order > maxOrd {
+			maxOrd = c.Order
+		}
+	}
+	card := PrincipleCard{
+		ID:        newID("prin"),
+		Title:     title,
+		Content:   content,
+		Color:     color,
+		ProjectID: projectID,
+		Order:     maxOrd + 1,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	s.data.Principles = append(s.data.Principles, card)
+	err := s.saveLocked()
+	s.mu.Unlock()
+	if err != nil {
+		return PrincipleCard{}, err
+	}
+	s.notifyPrinciples(card.ID, false)
+	return card, nil
+}
+
+// AppendToPrinciple appends a bullet line to an existing methodology card.
+func (s *FlowService) AppendToPrinciple(id, line string) (PrincipleCard, error) {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return PrincipleCard{}, errors.New("追加内容不能为空")
+	}
+	s.mu.Lock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		s.mu.Unlock()
+		return PrincipleCard{}, err
+	}
+	idx := slices.IndexFunc(s.data.Principles, func(c PrincipleCard) bool { return c.ID == id })
+	if idx < 0 {
+		s.mu.Unlock()
+		return PrincipleCard{}, errors.New("未找到对应方法论卡片")
+	}
+	existing := strings.TrimRight(s.data.Principles[idx].Content, "\r\n")
+	if !strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "*") && !strings.HasPrefix(line, "#") {
+		line = "- " + line
+	}
+	if existing == "" {
+		s.data.Principles[idx].Content = line
+	} else {
+		s.data.Principles[idx].Content = existing + "\n" + line
+	}
+	s.data.Principles[idx].UpdatedAt = time.Now().Format(time.RFC3339)
+	card := s.data.Principles[idx]
+	err := s.saveLocked()
+	s.mu.Unlock()
+	if err != nil {
+		return PrincipleCard{}, err
+	}
+	s.notifyPrinciples(card.ID, false)
+	return card, nil
+}
+
+// ReorderPrinciples updates the display order of methodology cards.
+func (s *FlowService) ReorderPrinciples(ids []string) error {
+	s.mu.Lock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	orderMap := make(map[string]int, len(ids))
+	for i, id := range ids {
+		orderMap[id] = i
+	}
+	for i := range s.data.Principles {
+		if ord, ok := orderMap[s.data.Principles[i].ID]; ok {
+			s.data.Principles[i].Order = ord
+		}
+	}
+	err := s.saveLocked()
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	s.notifyPrinciples("", false)
+	return nil
+}
+
+// DeletePrinciple removes a methodology card by ID.
+func (s *FlowService) DeletePrinciple(id string) error {
+	s.mu.Lock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	before := len(s.data.Principles)
+	s.data.Principles = slices.DeleteFunc(s.data.Principles, func(c PrincipleCard) bool { return c.ID == id })
+	if len(s.data.Principles) == before {
+		s.mu.Unlock()
+		return errors.New("未找到对应方法论卡片")
+	}
+	err := s.saveLocked()
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	s.notifyPrinciples(id, true)
+	return nil
 }
 
 // OpenDataFolder opens the local directory containing flowbook-data.json in Explorer/Finder.

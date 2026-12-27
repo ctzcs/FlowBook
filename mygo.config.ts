@@ -4,7 +4,7 @@ export default defineConfig({
   name: "FlowBook",
   slug: "flowbook",
   identifier: "com.flowbook.app",
-  version: "0.2.0",
+  version: "0.3.0",
   copyright: "© 2026 FlowBook",
   // `mygo dev` runs devCommand and loads devUrl; `mygo build` runs
   // buildCommand and embeds frontendDist into the app.

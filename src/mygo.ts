@@ -42,6 +42,23 @@ export interface AppInfo {
   availableVersion: string;
 }
 
+/** DataPackageResult describes the outcome of exporting or importing a FlowBook data package. */
+export interface DataPackageResult {
+  canceled: boolean;
+  path: string;
+  /** "export" | "merge" | "replace" */
+  mode: string;
+  projects: number;
+  tasks: number;
+  blocks: number;
+  parking: number;
+  mistakes: number;
+  notes: number;
+  principles: number;
+  images: number;
+  backupPath?: string;
+}
+
 /**
  * Mistake is a lightweight daily reflection entry: either a valuable thought ("insight")
  * or a pitfall/focus-drift correction ("issue").
@@ -88,6 +105,19 @@ export interface ParkingItem {
   createdAt: string;
 }
 
+/** PrincipleCard is a high-density methodology / playbook card (Sticky Note style). */
+export interface PrincipleCard {
+  id: string;
+  title: string;
+  content: string;
+  /** "yellow" | "paper" | "blue" | "green" | "rose" */
+  color: string;
+  projectId?: string;
+  order: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 /** Project groups tasks, parking ideas, note blocks, and mistakes (e.g. different game projects). */
 export interface Project {
   id: string;
@@ -120,6 +150,7 @@ export interface StoreSnapshot {
   mistakes: Mistake[];
   rules: Rule[];
   notes: NoteEntry[];
+  principles: PrincipleCard[];
   customTags: string[];
   dataPath: string;
 }
@@ -164,7 +195,7 @@ export interface UpdateProgressEvent {
 
 // ---- Services ----
 
-/** FlowService exposes focus, projects, draggable Markdown blocks, parking lot, mistakes, rules, and review persistence. */
+/** FlowService exposes focus, projects, draggable Markdown blocks, parking lot, mistakes, principles, and review persistence. */
 export const FlowService = {
   /** AddCustomTag saves a user-defined mistake tag. */
   addCustomTag: bind<[string], string[]>("FlowService.AddCustomTag", (tag: string) => [tag]),
@@ -178,6 +209,8 @@ export const FlowService = {
   addRule: bind<[string, string, boolean], Rule>("FlowService.AddRule", (title: string, tag: string, active: boolean) => [title, tag, active]),
   /** AddTask creates a new task (or nested sub-task when parentID != "") for a given YYYY-MM-DD date. */
   addTask: bind<[string, string, boolean, TaskStatus, string, string, string], Task>("FlowService.AddTask", (date: string, title: string, isMain: boolean, status: TaskStatus, anchor: string, projectID: string, parentID: string) => [date, title, isMain, status, anchor, projectID, parentID]),
+  /** AppendToPrinciple appends a bullet line to an existing methodology card. */
+  appendToPrinciple: bind<[string, string], PrincipleCard>("FlowService.AppendToPrinciple", (id: string, line: string) => [id, line]),
   /** ArchiveParking marks a parking item archived or restores it. */
   archiveParking: bind<[string, boolean], void>("FlowService.ArchiveParking", (id: string, archived: boolean) => [id, archived]),
   /** CheckRuleToday records whether the user kept or broke a guardrail on a given date. */
@@ -190,24 +223,52 @@ export const FlowService = {
   deleteMistake: bind<[string], void>("FlowService.DeleteMistake", (id: string) => [id]),
   /** DeleteParking permanently removes a parking item. */
   deleteParking: bind<[string], void>("FlowService.DeleteParking", (id: string) => [id]),
+  /** DeletePrinciple removes a methodology card by ID. */
+  deletePrinciple: bind<[string], void>("FlowService.DeletePrinciple", (id: string) => [id]),
   /** DeleteProject removes a project and unassigns its references (keeping all tasks/ideas/blocks intact). */
   deleteProject: bind<[string], void>("FlowService.DeleteProject", (id: string) => [id]),
   /** DeleteRule removes a guardrail rule. */
   deleteRule: bind<[string], void>("FlowService.DeleteRule", (id: string) => [id]),
   /** DeleteTask removes a task and all of its nested sub-tasks by ID. */
   deleteTask: bind<[string], void>("FlowService.DeleteTask", (id: string) => [id]),
+  /**
+   * ExportDataPackage opens a native Save dialog and exports all FlowBook data and local images into a .zip package.
+   * AI API keys/config are intentionally excluded for security.
+   */
+  exportDataPackage: bind<[], DataPackageResult>("FlowService.ExportDataPackage", () => []),
+  /** ExportDataPackageTo writes a complete FlowBook backup archive (manifest.json + flowbook-data.json + images/*) to destPath. */
+  exportDataPackageTo: bind<[string], DataPackageResult>("FlowService.ExportDataPackageTo", (destPath: string) => [destPath]),
   /** ExportReviewMarkdown builds a structured Markdown summary for a date range [startDate, endDate] inclusive. */
   exportReviewMarkdown: bind<[string, string, string, string], string>("FlowService.ExportReviewMarkdown", (title: string, startDate: string, endDate: string, noteKey: string) => [title, startDate, endDate, noteKey]),
   /** GetSnapshot loads and returns all persisted FlowBook data. */
   getSnapshot: bind<[], StoreSnapshot>("FlowService.GetSnapshot", () => []),
+  /**
+   * ImportDataPackage opens a native Open dialog and imports a .zip FlowBook package (or raw flowbook-data.json).
+   * mode must be "merge" (keep existing items and merge new/newer ones) or "replace" (overwrite after auto-backup).
+   */
+  importDataPackage: bind<[string], DataPackageResult>("FlowService.ImportDataPackage", (mode: string) => [mode]),
+  /**
+   * ImportDataPackageFrom validates and imports a FlowBook .zip archive or raw flowbook-data.json file.
+   * Always creates an automatic pre-import JSON backup under <PathUserData>/backups/ before mutating state.
+   */
+  importDataPackageFrom: bind<[string, string], DataPackageResult>("FlowService.ImportDataPackageFrom", (srcPath: string, mode: string) => [srcPath, mode]),
+  /** ImportImageFile copies a local image file into <PathUserData>/images and returns "fbimg://<filename>". */
+  importImageFile: bind<[string], string>("FlowService.ImportImageFile", (localPath: string) => [localPath]),
   /** OpenDataFolder opens the local directory containing flowbook-data.json in Explorer/Finder. */
   openDataFolder: bind<[], void>("FlowService.OpenDataFolder", () => []),
+  /**
+   * PickImage opens a native image picker dialog and imports the chosen image.
+   * Returns "" if the user canceled.
+   */
+  pickImage: bind<[], string>("FlowService.PickImage", () => []),
   /** PromoteParking converts a parking lot idea into a task on targetDate, keeping its ProjectID. */
   promoteParking: bind<[string, string, boolean], Task>("FlowService.PromoteParking", (id: string, targetDate: string, isMain: boolean) => [id, targetDate, isMain]),
   /** ReorderBlocks updates the order of Markdown blocks. */
   reorderBlocks: bind<[string[]], void>("FlowService.ReorderBlocks", (ids: string[]) => [ids]),
   /** ReorderParking updates the order of parking lot ideas. */
   reorderParking: bind<[string[]], void>("FlowService.ReorderParking", (ids: string[]) => [ids]),
+  /** ReorderPrinciples updates the display order of methodology cards. */
+  reorderPrinciples: bind<[string[]], void>("FlowService.ReorderPrinciples", (ids: string[]) => [ids]),
   /** ReorderTasks updates the display order of tasks according to the provided ID list. */
   reorderTasks: bind<[string[]], void>("FlowService.ReorderTasks", (ids: string[]) => [ids]),
   /**
@@ -215,8 +276,15 @@ export const FlowService = {
    * When creating with afterID != "", the new block is inserted right after afterID among siblings under parentID.
    */
   saveBlock: bind<[string, string, string, string, string, string], NoteBlock>("FlowService.SaveBlock", (id: string, date: string, content: string, projectID: string, afterID: string, parentID: string) => [id, date, content, projectID, afterID, parentID]),
+  /**
+   * SaveImageBytes stores raw image bytes (base64 on TS side) under <PathUserData>/images
+   * and returns a portable Markdown URL "fbimg://<filename>".
+   */
+  saveImageBytes: bind<[string, string], string>("FlowService.SaveImageBytes", (filename: string, data: string) => [filename, data]),
   /** SaveNote saves or updates a weekly or monthly reflection note. */
   saveNote: bind<[string, string], NoteEntry>("FlowService.SaveNote", (key: string, content: string) => [key, content]),
+  /** SavePrinciple creates a new methodology card (when id == "") or updates an existing card. */
+  savePrinciple: bind<[string, string, string, string, string], PrincipleCard>("FlowService.SavePrinciple", (id: string, title: string, content: string, color: string, projectID: string) => [id, title, content, color, projectID]),
   /** SetBlockParent nests a Markdown block under parentID (or promotes it to root when parentID == ""). */
   setBlockParent: bind<[string, string], NoteBlock>("FlowService.SetBlockParent", (id: string, parentID: string) => [id, parentID]),
   /** SetProjectArchived toggles whether a project is archived (hidden from the top bar, history preserved). */
@@ -245,6 +313,8 @@ export const AppService = {
   beginFloatDrag: bind<[], void>("AppService.BeginFloatDrag", () => []),
   /** CheckUpdates checks the configured signed update feed for a newer version. */
   checkUpdates: bind<[], UpdateCheckResult>("AppService.CheckUpdates", () => []),
+  /** CloseCurrentWindow closes the caller window (used by frameless sticky-note pop-out windows). */
+  closeCurrentWindow: bind<[], void>("AppService.CloseCurrentWindow", () => []),
   /** CopyText writes plain text to the native OS clipboard. */
   copyText: bind<[string], void>("AppService.CopyText", (text: string) => [text]),
   /** EndFloatDrag finishes a drag gesture and reports whether the pointer actually dragged (vs clicked). */
@@ -259,6 +329,8 @@ export const AppService = {
   minimizeToFloat: bind<[], void>("AppService.MinimizeToFloat", () => []),
   /** OpenExternal opens an http(s) URL in the default system browser. */
   openExternal: bind<[string], void>("AppService.OpenExternal", (rawURL: string) => [rawURL]),
+  /** OpenPrincipleWindow opens (or focuses) a standalone desktop sticky-note window for a methodology card. */
+  openPrincipleWindow: bind<[string], void>("AppService.OpenPrincipleWindow", (id: string) => [id]),
   /** OpenUpdaterWindow opens MyGo's built-in Sparkle-style update dialog. */
   openUpdaterWindow: bind<[], void>("AppService.OpenUpdaterWindow", () => []),
   /** ReadClipboardText reads plain text from the native OS clipboard. */
@@ -301,4 +373,5 @@ export const events = {
   updateProgress: event<UpdateProgressEvent>("update-progress"),
   updateStateChanged: event<AppInfo>("update-state-changed"),
   navigateView: event<string>("navigate-view"),
+  principlesChanged: event<string>("principles-changed"),
 } as const;
